@@ -318,6 +318,49 @@ public final class S3Client {
 	}
 
 	// -------------------------------------------------------------------------
+	// Presigned links
+	// -------------------------------------------------------------------------
+
+	/**
+	 * A link anyone can open, until it expires.
+	 *
+	 * @param uri               the link
+	 * @param credentialsExpire when the temporary credentials that signed it expire, and the link
+	 *                          with them; {@code null} for long-lived keys
+	 */
+	public record Presigned(java.net.URI uri, Instant credentialsExpire) {}
+
+	/**
+	 * Presign a GET of one object: a link to share. Nothing is sent to S3, so call it after the
+	 * object is there; an upload has already learned the bucket's region by then.
+	 *
+	 * @param bucket  the bucket
+	 * @param key     the object key
+	 * @param expires how long the link lasts, at most seven days
+	 * @return the link, or an error when no credentials can be had
+	 */
+	public S3Result<Presigned> presignGet(String bucket, String key, java.time.Duration expires) {
+		AwsCredentials credentials;
+		try {
+			credentials = resolver.resolve(profile);
+		} catch (AwsCli.SsoLoginRequiredException e) {
+			return S3Result.err(new S3Error.CredentialsUnavailable(e.getMessage()
+					+ " Run 'aws sso login --profile " + describe(profile.getAwsProfileName())
+					+ "' or use the panel's Sign in action."));
+		} catch (IOException e) {
+			return S3Result.err(new S3Error.CredentialsUnavailable(e.getMessage()));
+		}
+		S3Endpoint.Target target = endpoint.target(bucket, key, Map.of());
+		long seconds = Math.max(1, Math.min(SigV4.MAX_PRESIGN_SECONDS, expires.toSeconds()));
+		String query = SigV4.forS3(target.region()).presign("GET", target.canonicalPath(), target.host(),
+				credentials, Instant.now(), seconds);
+		String base = target.uri().toString();
+		int q = base.indexOf('?');
+		java.net.URI uri = java.net.URI.create((q < 0 ? base : base.substring(0, q)) + '?' + query);
+		return S3Result.ok(new Presigned(uri, credentials.isTemporary() ? credentials.expiresAt() : null));
+	}
+
+	// -------------------------------------------------------------------------
 	// Upload
 	// -------------------------------------------------------------------------
 

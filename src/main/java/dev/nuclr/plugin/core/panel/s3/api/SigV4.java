@@ -168,6 +168,56 @@ public final class SigV4 {
 		return new Signed(out, canonicalRequest, stringToSign);
 	}
 
+	/** The longest a presigned link may last under signature version 4: seven days. */
+	public static final long MAX_PRESIGN_SECONDS = 7L * 24 * 60 * 60;
+
+	/**
+	 * Presign a request: the query string that lets anyone holding the URL make it, until it
+	 * expires, without credentials of their own. Only {@code host} is signed and the payload is
+	 * {@link #UNSIGNED_PAYLOAD}, as every S3 SDK does for a shareable GET link.
+	 *
+	 * @param method         HTTP method, upper case
+	 * @param canonicalPath  the URI path, already percent-encoded by {@link #encodePath}
+	 * @param host           the {@code Host} the URL is addressed to, with any port
+	 * @param credentials    the access key, secret and optional session token to sign with
+	 * @param when           when the link starts to be valid
+	 * @param expiresSeconds how long it stays valid, 1 to {@link #MAX_PRESIGN_SECONDS}
+	 * @return the encoded query string, ending with {@code X-Amz-Signature}
+	 */
+	public String presign(String method, String canonicalPath, String host, AwsCredentials credentials,
+			Instant when, long expiresSeconds) {
+
+		if (expiresSeconds < 1 || expiresSeconds > MAX_PRESIGN_SECONDS) {
+			throw new IllegalArgumentException("A presigned link lasts 1 second to 7 days, not " + expiresSeconds);
+		}
+		String amzDateTime = AMZ_DATE_TIME.format(when);
+		String scope = AMZ_DATE.format(when) + '/' + region + '/' + service + "/aws4_request";
+
+		var query = new TreeMap<String, String>();
+		query.put("X-Amz-Algorithm", ALGORITHM);
+		query.put("X-Amz-Credential", credentials.accessKeyId() + '/' + scope);
+		query.put("X-Amz-Date", amzDateTime);
+		query.put("X-Amz-Expires", String.valueOf(expiresSeconds));
+		query.put("X-Amz-SignedHeaders", "host");
+		if (credentials.sessionToken() != null && !credentials.sessionToken().isBlank()) {
+			query.put("X-Amz-Security-Token", credentials.sessionToken());
+		}
+		String canonicalQuery = canonicalQuery(query);
+
+		String canonicalRequest = method + '\n'
+				+ canonicalPath + '\n'
+				+ canonicalQuery + '\n'
+				+ "host:" + host + '\n' + '\n'
+				+ "host" + '\n'
+				+ UNSIGNED_PAYLOAD;
+		String stringToSign = ALGORITHM + '\n'
+				+ amzDateTime + '\n'
+				+ scope + '\n'
+				+ hex(sha256(canonicalRequest.getBytes(StandardCharsets.UTF_8)));
+		String signature = hex(hmac(signingKey(credentials.secretAccessKey(), AMZ_DATE.format(when)), stringToSign));
+		return canonicalQuery + "&X-Amz-Signature=" + signature;
+	}
+
 	/**
 	 * Derive the date/region/service signing key. Exposed so tests can check it against the
 	 * key-derivation vector published with the signature specification.

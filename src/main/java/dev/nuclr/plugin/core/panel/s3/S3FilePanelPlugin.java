@@ -584,6 +584,19 @@ public class S3FilePanelPlugin implements FilePanelNuclrPlugin {
 			return;
 		}
 
+		// Commander's share flow: describe what sharing here would mean, then share once picked.
+		if (dev.nuclr.plugin.core.panel.s3.share.S3Share.SHARE_DESCRIBE.equals(actionType)) {
+			if (data != null) {
+				data.putAll(dev.nuclr.plugin.core.panel.s3.share.S3Share.describe(selectedResources,
+						S3Clients.store().load().size()));
+			}
+			return;
+		}
+		if (dev.nuclr.plugin.core.panel.s3.share.S3Share.SHARE_FILES.equals(actionType)) {
+			shareFiles(selectedResources, data);
+			return;
+		}
+
 		switch (actionType) {
 			case ACTION_PROFILE_NEW -> newProfile(data);
 			case ACTION_PROFILE_EDIT -> editProfile(focusedResource, data);
@@ -744,6 +757,18 @@ public class S3FilePanelPlugin implements FilePanelNuclrPlugin {
 				Dialogs.error(tr("sso.title"), tr("sso.failed", e.getMessage()));
 			}
 		});
+	}
+
+	/** Upload the files Commander hands over and share presigned links to them. */
+	private void shareFiles(List<NuclrResource> resources, Map<String, Object> data) {
+		var items = dev.nuclr.plugin.core.panel.s3.share.S3Share.items(resources);
+		var profiles = S3Clients.store().load();
+		if (items.isEmpty() || profiles.isEmpty()) {
+			return;
+		}
+		java.awt.Component owner = data != null
+				&& data.get(dev.nuclr.plugin.core.panel.s3.share.S3Share.OWNER_KEY) instanceof java.awt.Component c ? c : null;
+		javax.swing.SwingUtilities.invokeLater(() -> dev.nuclr.plugin.core.panel.s3.share.S3ShareDialog.show(owner, items, profiles));
 	}
 
 	/** Put a row's {@code s3://} URL on the clipboard — the form every AWS tool accepts. */

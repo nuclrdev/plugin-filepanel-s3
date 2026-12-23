@@ -175,4 +175,27 @@ class SigV4Test {
 	void emptyBodyHashIsCorrect() {
 		assertEquals(SigV4.EMPTY_BODY_SHA256, SigV4.sha256Hex(new byte[0]));
 	}
+
+	@Test
+	@DisplayName("A presigned GET matches the example in the S3 documentation")
+	void presignedGetMatchesTheDocumentedExample() {
+		// "Authenticating Requests: Using Query Parameters", Amazon S3 API reference.
+		var credentials = AwsCredentials.of("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+		String query = SigV4.forS3("us-east-1").presign("GET", "/test.txt", "examplebucket.s3.amazonaws.com",
+				credentials, Instant.parse("2013-05-24T00:00:00Z"), 86400);
+		assertTrue(query.startsWith("X-Amz-Algorithm=AWS4-HMAC-SHA256"
+				+ "&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request"
+				+ "&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host"), query);
+		assertTrue(query.endsWith("&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"),
+				query);
+	}
+
+	@Test
+	@DisplayName("A presigned link carries the session token of temporary credentials")
+	void presignedLinkCarriesTheSessionToken() {
+		var credentials = new AwsCredentials("ASIAEXAMPLE", "secret", "token/with+chars", null);
+		String query = SigV4.forS3("eu-west-1").presign("GET", "/a.txt", "b.s3.eu-west-1.amazonaws.com",
+				credentials, Instant.parse("2026-12-23T00:00:00Z"), 3600);
+		assertTrue(query.contains("X-Amz-Security-Token=token%2Fwith%2Bchars"), query);
+	}
 }

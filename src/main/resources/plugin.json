@@ -17,7 +17,8 @@
 			"docUrl": "https://github.com/nuclrdev/plugin-filepanel-s3",
 			"developer": "Official",
 			"singleton": false,
-			"connections": true
+			"connections": true,
+			"share": { "label": "S3" }
 		}
 	]
 }

@@ -160,7 +160,7 @@ public final class S3CopyService {
 	 * several at a time. Keeping them apart is what makes the parallelism safe — by the time
 	 * anything runs concurrently there is nothing left to ask.
 	 */
-	private int runDownload(List<NuclrResource> sources, Path destination, ConflictDialog.Action existingMode,
+	int runDownload(List<NuclrResource> sources, Path destination, ConflictDialog.Action existingMode,
 			int concurrency, NuclrPluginCallback callback, List<String> failures,
 			NuclrPluginContext context, String sourceUuid) {
 
@@ -168,6 +168,9 @@ public final class S3CopyService {
 		var tasks = new ArrayList<ParallelTransfers.Task>();
 		var groups = new ArrayList<NuclrResource>();
 		var groupClients = new ArrayList<S3Client>();
+		var manifests = new ArrayList<Manifest>();
+		// Every local path this run will write, so two items can never be planned onto one file.
+		var reserved = new HashSet<String>();
 
 		callback.onStart(tr(key("transfer.preparing")));
 
@@ -184,12 +187,13 @@ public final class S3CopyService {
 			}
 
 			int group = groups.size();
+			var manifest = new Manifest();
 			Outcome planned = S3Resource.isObjectDir(source)
 					? planFolderDownload(client, source, destination, existingMode, conflicts, group, tasks,
-							failures, callback)
+							failures, callback, manifest, reserved)
 					: planObjectDownload(client, S3Resource.bucketName(source), S3Resource.objectKey(source),
 							source.getName(), destination, source.getLength(), existingMode, conflicts,
-							group, tasks, failures);
+							group, tasks, failures, manifest, reserved);
 
 			if (planned == Outcome.CANCELLED) {
 				return 0;
@@ -197,6 +201,7 @@ public final class S3CopyService {
 			if (planned == Outcome.OK) {
 				groups.add(source);
 				groupClients.add(client);
+				manifests.add(manifest);
 			}
 		}
 
@@ -211,7 +216,7 @@ public final class S3CopyService {
 			transferred++;
 			// For a move, the mark stays put when the source could not be removed: the item is
 			// still there, and the panel should keep showing it as selected.
-			if (!moving || deleteSource(groupClients.get(group), groups.get(group), failures)) {
+			if (!moving || deleteSource(groupClients.get(group), groups.get(group), manifests.get(group), failures)) {
 				Selections.unmark(context, sourceUuid, groups.get(group));
 			}
 		}
@@ -229,7 +234,8 @@ public final class S3CopyService {
 	/** Plan a bucket prefix as a local directory tree: make the folders, queue the objects. */
 	private Outcome planFolderDownload(S3Client client, NuclrResource folder, Path destination,
 			ConflictDialog.Action existingMode, ConflictDialog conflicts, int group,
-			List<ParallelTransfers.Task> tasks, List<String> failures, NuclrPluginCallback callback) {
+			List<ParallelTransfers.Task> tasks, List<String> failures, NuclrPluginCallback callback,
+			Manifest manifest, Set<String> reserved) {
 
 		String bucket = S3Resource.bucketName(folder);
 		String prefix = S3Resource.objectPrefix(folder);
@@ -265,8 +271,10 @@ public final class S3CopyService {
 				// A folder placeholder: make the directory, there are no bytes to fetch.
 				try {
 					Files.createDirectories(target);
+					manifest.arrived(entry.key());
 				} catch (IOException e) {
 					failures.add(relative + " (" + e.getMessage() + ')');
+					manifest.leftBehind();
 				}
 				continue;
 			}
@@ -275,12 +283,13 @@ public final class S3CopyService {
 				Files.createDirectories(target.getParent());
 			} catch (IOException e) {
 				failures.add(relative + " (" + e.getMessage() + ')');
+				manifest.leftBehind();
 				continue;
 			}
 
 			Outcome planned = planObjectDownload(client, bucket, entry.key(),
 					target.getFileName().toString(), target.getParent(), entry.size(),
-					existingMode, conflicts, group, tasks, failures);
+					existingMode, conflicts, group, tasks, failures, manifest, reserved);
 			if (planned == Outcome.CANCELLED) {
 				return Outcome.CANCELLED;
 			}
@@ -297,18 +306,27 @@ public final class S3CopyService {
 	 */
 	private Outcome planObjectDownload(S3Client client, String bucket, String key, String name, Path directory,
 			long size, ConflictDialog.Action existingMode, ConflictDialog conflicts, int group,
-			List<ParallelTransfers.Task> tasks, List<String> failures) {
+			List<ParallelTransfers.Task> tasks, List<String> failures, Manifest manifest, Set<String> reserved) {
 
 		if (key == null) {
 			failures.add(tr("transfer.failure.not.downloadable", name));
+			manifest.leftBehind();
 			return Outcome.FAILED;
 		}
 
 		Path target = directory.resolve(name);
 		boolean append = false;
 
-		if (Files.exists(target)) {
-			Predicate<String> existsHere = candidate -> Files.exists(directory.resolve(candidate));
+		// A name is taken by a file on disk, or by another item of this same transfer.
+		Predicate<String> existsHere = candidate -> Files.exists(directory.resolve(candidate))
+				|| reserved.contains(localKey(directory.resolve(candidate)));
+
+		if (reserved.contains(localKey(target))) {
+			// Two incoming items want one file: names that differ only in case on a file system
+			// that ignores it, or a rename that landed on a later item's name. Neither may replace
+			// the other, whatever the policy says about files that were already there.
+			target = directory.resolve(ConflictDialog.autoRenameName(name, existsHere));
+		} else if (Files.exists(target)) {
 			ConflictDialog.Action action = existingMode;
 			String renameName = null;
 
@@ -327,21 +345,25 @@ public final class S3CopyService {
 					return Outcome.CANCELLED;
 				}
 				case SKIP -> {
+					// Skipped means still wanted where it is: a move must not remove it.
+					manifest.leftBehind();
 					return Outcome.OK;
 				}
 				case RENAME -> {
 					String chosen = renameName != null ? renameName : ConflictDialog.autoRenameName(name, existsHere);
-					target = directory.resolve(chosen);
-					// A typed or remembered name can still clash; number it once more.
-					if (Files.exists(target)) {
-						target = directory.resolve(ConflictDialog.autoRenameName(chosen, existsHere));
+					// A typed or remembered name can still clash, with a file or with another item
+					// of this run; number it once more.
+					if (existsHere.test(chosen)) {
+						chosen = ConflictDialog.autoRenameName(chosen, existsHere);
 					}
+					target = directory.resolve(chosen);
 				}
 				case APPEND -> append = true;
 				case OVERWRITE -> { /* write straight over it */ }
 			}
 		}
 
+		reserved.add(localKey(target));
 		final Path plannedTarget = target;
 		final boolean appendMode = append;
 
@@ -364,8 +386,12 @@ public final class S3CopyService {
 
 			@Override
 			public Outcome transfer(S3Client.ProgressListener progress, BooleanSupplier cancelled) {
-				return fetchObject(client, bucket, key, name, directory, plannedTarget, appendMode,
+				Outcome outcome = fetchObject(client, bucket, key, name, directory, plannedTarget, appendMode,
 						progress, cancelled, failures);
+				if (outcome == Outcome.OK) {
+					manifest.arrived(key);
+				}
+				return outcome;
 			}
 		});
 
@@ -488,12 +514,15 @@ public final class S3CopyService {
 	 * clashes are settled on one thread while the dialog can still be shown, and what reaches the
 	 * workers is a list of keys to write.
 	 */
-	private int runUpload(S3Client client, String bucket, String prefix, List<NuclrResource> sources,
+	int runUpload(S3Client client, String bucket, String prefix, List<NuclrResource> sources,
 			ConflictDialog.Action existingMode, Map<String, NuclrResource> existingByName, int concurrency,
 			NuclrPluginCallback callback, List<String> failures) {
 
 		var conflicts = new ConflictDialog();
 		Set<String> taken = new HashSet<>(existingByName.keySet());
+		// What this run will write: full keys under uploaded folders, and names at the top level.
+		var plannedKeys = new HashSet<String>();
+		var plannedNames = new HashSet<String>();
 		var tasks = new ArrayList<ParallelTransfers.Task>();
 		var groups = new ArrayList<NuclrResource>();
 
@@ -509,11 +538,12 @@ public final class S3CopyService {
 			int group = groups.size();
 
 			if (source.isFolder()) {
-				Outcome planned = planDirectoryUpload(client, bucket, prefix, source, group, tasks, failures);
-				if (planned == Outcome.CANCELLED) {
+				Outcome outcome = planDirectoryUpload(client, bucket, prefix, source, existingMode, conflicts,
+						plannedKeys, group, tasks, failures, callback);
+				if (outcome == Outcome.CANCELLED) {
 					return 0;
 				}
-				if (planned == Outcome.OK) {
+				if (outcome == Outcome.OK) {
 					groups.add(source);
 					taken.add(name);
 				}
@@ -521,7 +551,10 @@ public final class S3CopyService {
 			}
 
 			Predicate<String> takenHere = taken::contains;
-			if (takenHere.test(name)) {
+			if (plannedNames.contains(name)) {
+				// Two incoming files with one name: neither replaces the other, whatever the policy.
+				name = ConflictDialog.autoRenameName(name, takenHere);
+			} else if (takenHere.test(name)) {
 				ConflictDialog.Action action = existingMode;
 				String renameName = null;
 
@@ -551,6 +584,7 @@ public final class S3CopyService {
 			}
 
 			taken.add(name);
+			plannedNames.add(name);
 			groups.add(source);
 			queueUpload(client, source, bucket, prefix + name, source.getName(), sourceSize(source),
 					group, tasks, failures);
@@ -578,7 +612,8 @@ public final class S3CopyService {
 
 	/** Plan a local directory tree, its structure becoming key structure. */
 	private Outcome planDirectoryUpload(S3Client client, String bucket, String prefix, NuclrResource source,
-			int group, List<ParallelTransfers.Task> tasks, List<String> failures) {
+			ConflictDialog.Action existingMode, ConflictDialog conflicts, Set<String> planned, int group,
+			List<ParallelTransfers.Task> tasks, List<String> failures, NuclrPluginCallback callback) {
 
 		Path directory = source.getPath();
 		if (directory == null || !Files.isDirectory(directory)) {
@@ -605,9 +640,32 @@ public final class S3CopyService {
 			return Outcome.OK;
 		}
 
+		// What is already under the destination folder, so each file can be checked against it.
+		S3Result<Set<String>> existing = existingKeys(client, bucket, rootPrefix, callback::isCancelled);
+		if (existing.isCancelled()) {
+			return Outcome.CANCELLED;
+		}
+		if (!existing.isOk()) {
+			failures.add(source.getName() + " (" + existing.errorOrNull().display() + ')');
+			return Outcome.FAILED;
+		}
+		Set<String> taken = existing.orNull();
+
 		for (Path file : files) {
 
 			String relative = directory.relativize(file).toString().replace(java.io.File.separatorChar, '/');
+
+			String wanted = rootPrefix + relative;
+			Settled settled = settle("s3://" + bucket + '/' + wanted, wanted, taken::contains, planned::contains,
+					() -> ConflictDialog.pathDetail(file), () -> describeObject(client, bucket, wanted),
+					existingMode, conflicts);
+			if (settled.cancelled()) {
+				return Outcome.CANCELLED;
+			}
+			if (settled.key() == null) {
+				continue;
+			}
+			planned.add(settled.key());
 
 			long size;
 			try {
@@ -617,7 +675,7 @@ public final class S3CopyService {
 				continue;
 			}
 
-			queueUpload(client, null, bucket, rootPrefix + relative, relative, size, group, tasks, failures,
+			queueUpload(client, null, bucket, settled.key(), relative, size, group, tasks, failures,
 					() -> Files.newInputStream(file));
 		}
 
@@ -719,7 +777,7 @@ public final class S3CopyService {
 		int[] copied = {0};
 
 		ProgressDialog.run(title(), callback -> copied[0] = runServerSideCopy(
-				client, sources, destinationBucket, destinationPrefix, options.concurrency(),
+				client, sources, destinationBucket, destinationPrefix, options.existing(), options.concurrency(),
 				callback, failures, context, sourceUuid));
 
 		if (copied[0] > 0) {
@@ -736,12 +794,26 @@ public final class S3CopyService {
 	 * this is where running several at once pays best: a prefix of a thousand small objects goes
 	 * from a thousand serial round trips to a fraction of that in wall-clock time.
 	 */
-	private int runServerSideCopy(S3Client client, List<NuclrResource> sources, String destinationBucket,
-			String destinationPrefix, int concurrency, NuclrPluginCallback callback, List<String> failures,
-			NuclrPluginContext context, String sourceUuid) {
+	int runServerSideCopy(S3Client client, List<NuclrResource> sources, String destinationBucket,
+			String destinationPrefix, ConflictDialog.Action existingMode, int concurrency,
+			NuclrPluginCallback callback, List<String> failures, NuclrPluginContext context, String sourceUuid) {
 
+		var conflicts = new ConflictDialog();
 		var tasks = new ArrayList<ParallelTransfers.Task>();
 		var groups = new ArrayList<NuclrResource>();
+		var manifests = new ArrayList<Manifest>();
+		var plan = new CopyPlan();
+		// Everything selected is an original of this run, including what ends up refused or skipped.
+		for (NuclrResource source : sources) {
+			if (!destinationBucket.equals(S3Resource.bucketName(source))) {
+				continue;
+			}
+			if (S3Resource.isObjectDir(source)) {
+				plan.readFolder(S3Resource.objectPrefix(source));
+			} else {
+				plan.add(-1, S3Resource.objectKey(source), null);
+			}
+		}
 
 		callback.onStart(tr(key("transfer.preparing")));
 
@@ -753,19 +825,68 @@ public final class S3CopyService {
 
 			String sourceBucket = S3Resource.bucketName(source);
 			int group = groups.size();
+			var manifest = new Manifest();
 
 			if (S3Resource.isObjectDir(source)) {
-				Outcome planned = planPrefixServerSideCopy(client, sourceBucket, S3Resource.objectPrefix(source),
-						destinationBucket, destinationPrefix + stripSlash(source.getName()) + '/',
+				String sourcePrefix = S3Resource.objectPrefix(source);
+				String target = destinationPrefix + stripSlash(source.getName()) + '/';
+				// Copying a folder into itself would never end; moving it there would then delete
+				// the copies along with the originals.
+				if (overlaps(sourceBucket, sourcePrefix, true, destinationBucket, target)) {
+					failures.add(tr("transfer.failure.into.itself", source.getName()));
+					continue;
+				}
+				Outcome outcome = planPrefixServerSideCopy(client, sourceBucket, sourcePrefix,
+						destinationBucket, target, existingMode, conflicts, manifest, plan,
 						group, tasks, failures, callback);
-				if (planned == Outcome.FAILED) {
+				if (outcome == Outcome.CANCELLED) {
+					return 0;
+				}
+				if (outcome == Outcome.FAILED) {
 					continue;
 				}
 			} else {
-				queueServerSideCopy(client, sourceBucket, S3Resource.objectKey(source), destinationBucket,
-						destinationPrefix + source.getName(), source.getName(), group, tasks, failures);
+				String sourceKey = S3Resource.objectKey(source);
+				String wanted = destinationPrefix + source.getName();
+				if (sourceKey != null && overlaps(sourceBucket, sourceKey, false, destinationBucket, wanted)) {
+					failures.add(tr("transfer.failure.onto.itself", source.getName()));
+					continue;
+				}
+				Settled settled;
+				try {
+					settled = settle("s3://" + destinationBucket + '/' + wanted, wanted,
+							candidate -> objectExists(client, destinationBucket, candidate), plan.written::contains,
+							() -> describeObject(client, sourceBucket, sourceKey),
+							() -> describeObject(client, destinationBucket, wanted), existingMode, conflicts);
+				} catch (ProbeFailed e) {
+					// Not knowing whether something is there is no licence to write over it.
+					failures.add(source.getName() + " (" + e.error.display() + ')');
+					continue;
+				}
+				if (settled.cancelled()) {
+					return 0;
+				}
+				if (settled.key() == null) {
+					continue;
+				}
+				// A rename may have landed on the source's own name.
+				if (sourceKey != null && overlaps(sourceBucket, sourceKey, false, destinationBucket, settled.key())) {
+					failures.add(tr("transfer.failure.onto.itself", source.getName()));
+					continue;
+				}
+				plan.add(group, sourceBucket.equals(destinationBucket) ? sourceKey : null, settled.key());
+				queueServerSideCopy(client, sourceBucket, sourceKey, destinationBucket,
+						settled.key(), source.getName(), group, tasks, failures, manifest);
 			}
 			groups.add(source);
+			manifests.add(manifest);
+		}
+
+		// With everything planned, no destination may be the name of something this run reads:
+		// the copy would replace an original, and a move would then delete the copy.
+		for (int group : plan.groupsWritingOverSources()) {
+			tasks.removeIf(task -> task.group() == group);
+			failures.add(tr("transfer.failure.over.source", groups.get(group).getName()));
 		}
 
 		ParallelTransfers.Summary summary =
@@ -778,7 +899,7 @@ public final class S3CopyService {
 			}
 			copied++;
 			// As above: a source that could not be removed keeps its mark.
-			if (!moving || deleteSource(client, groups.get(group), failures)) {
+			if (!moving || deleteSource(client, groups.get(group), manifests.get(group), failures)) {
 				Selections.unmark(context, sourceUuid, groups.get(group));
 			}
 		}
@@ -790,23 +911,61 @@ public final class S3CopyService {
 
 	/** Queue every object under one prefix for copying to another. */
 	private Outcome planPrefixServerSideCopy(S3Client client, String sourceBucket, String sourcePrefix,
-			String destinationBucket, String destinationPrefix, int group,
+			String destinationBucket, String destinationPrefix, ConflictDialog.Action existingMode,
+			ConflictDialog conflicts, Manifest manifest, CopyPlan plan, int group,
 			List<ParallelTransfers.Task> tasks, List<String> failures, NuclrPluginCallback callback) {
 
 		S3Result<List<S3ObjectEntry>> contents =
 				S3Walk.collect(client, sourceBucket, sourcePrefix, callback::isCancelled);
+		if (contents.isCancelled()) {
+			return Outcome.CANCELLED;
+		}
 		if (!contents.isOk()) {
 			failures.add(sourcePrefix + " (" + contents.errorOrNull().display() + ')');
 			return Outcome.FAILED;
 		}
+
+		// What is already under the destination folder, so each object can be checked against it.
+		S3Result<Set<String>> existing =
+				existingKeys(client, destinationBucket, destinationPrefix, callback::isCancelled);
+		if (existing.isCancelled()) {
+			return Outcome.CANCELLED;
+		}
+		if (!existing.isOk()) {
+			failures.add(sourcePrefix + " (" + existing.errorOrNull().display() + ')');
+			return Outcome.FAILED;
+		}
+		Set<String> taken = existing.orNull();
+		boolean sameBucket = sourceBucket.equals(destinationBucket);
 
 		for (S3ObjectEntry entry : contents.orNull()) {
 			String relative = S3Walk.relativeKey(entry.key(), sourcePrefix);
 			if (relative.isEmpty()) {
 				continue;
 			}
+			String wanted = destinationPrefix + relative;
+			if (entry.key().endsWith("/")) {
+				// A folder placeholder: made at the destination if it is not there, never a clash.
+				queueServerSideCopy(client, sourceBucket, entry.key(), destinationBucket,
+						wanted, relative, group, tasks, failures, manifest);
+				continue;
+			}
+			Settled settled = settle("s3://" + destinationBucket + '/' + wanted, wanted, taken::contains,
+					plan.written::contains,
+					() -> entry.size() + "   " + S3Resource.formatTimestamp(entry.lastModified()),
+					() -> describeObject(client, destinationBucket, wanted), existingMode, conflicts);
+			if (settled.cancelled()) {
+				return Outcome.CANCELLED;
+			}
+			if (settled.key() == null) {
+				manifest.leftBehind();
+				// Still an original of this run, and still not to be written over by another item.
+				plan.add(group, sameBucket ? entry.key() : null, null);
+				continue;
+			}
+			plan.add(group, sameBucket ? entry.key() : null, settled.key());
 			queueServerSideCopy(client, sourceBucket, entry.key(), destinationBucket,
-					destinationPrefix + relative, relative, group, tasks, failures);
+					settled.key(), relative, group, tasks, failures, manifest);
 		}
 
 		return Outcome.OK;
@@ -815,7 +974,7 @@ public final class S3CopyService {
 	/** Queue one key-to-key copy. */
 	private void queueServerSideCopy(S3Client client, String sourceBucket, String sourceKey,
 			String destinationBucket, String destinationKey, String name, int group,
-			List<ParallelTransfers.Task> tasks, List<String> failures) {
+			List<ParallelTransfers.Task> tasks, List<String> failures, Manifest manifest) {
 
 		tasks.add(new ParallelTransfers.Task() {
 
@@ -847,6 +1006,7 @@ public final class S3CopyService {
 					record(failures, name, result.errorOrNull().display());
 					return Outcome.FAILED;
 				}
+				manifest.arrived(sourceKey);
 				return Outcome.OK;
 			}
 		});
@@ -868,24 +1028,245 @@ public final class S3CopyService {
 		}
 	}
 
-	/** For a move: remove the source once the copy landed. A failure here is reported, not fatal. */
-	private boolean deleteSource(S3Client client, NuclrResource source, List<String> failures) {
+	/**
+	 * What a move of one folder may remove afterwards: the keys that were planned and seen to
+	 * arrive, and nothing else.
+	 *
+	 * <p>The source is never listed again to decide what to delete. A second listing would also
+	 * name what was skipped, what failed, and whatever someone else wrote there in the meantime.
+	 */
+	static final class Manifest {
+
+		private final List<String> objects = new ArrayList<>();
+		private final List<String> folders = new ArrayList<>();
+		private boolean leftBehind;
+
+		/** A key whose copy is known to be at the destination. Called from worker threads. */
+		synchronized void arrived(String key) {
+			if (key != null) {
+				(key.endsWith("/") ? folders : objects).add(key);
+			}
+		}
+
+		/** Something under the folder stays where it is: skipped, unreadable or not creatable. */
+		synchronized void leftBehind() {
+			leftBehind = true;
+		}
+
+		synchronized boolean everythingArrived() {
+			return !leftBehind;
+		}
+
+		synchronized List<String> objects() {
+			return List.copyOf(objects);
+		}
+
+		synchronized List<String> folders() {
+			return List.copyOf(folders);
+		}
+	}
+
+	/** Where one item goes: {@code key} is null when it is skipped. */
+	record Settled(boolean cancelled, String key) {}
+
+	/**
+	 * Decide what to do about a destination key that may be taken, by the policy chosen in the
+	 * transfer dialog or, when that is Ask, by asking.
+	 *
+	 * @param label          the destination as shown in the question
+	 * @param key            the key the item would be written to
+	 * @param keyExists      whether a key is taken at the destination
+	 * @param plannedByRun   whether a key is already the destination of another item of this run
+	 * @param newDetail      describes the incoming item, for the question
+	 * @param existingDetail describes the item in the way, for the question
+	 * @param existingMode   the chosen policy, or {@code null} to ask
+	 * @param conflicts      the dialog, which remembers an answer given for all
+	 * @return the key to write, a skip, or a cancellation
+	 */
+	static Settled settle(String label, String key, Predicate<String> keyExists, Predicate<String> plannedByRun,
+			java.util.function.Supplier<String> newDetail, java.util.function.Supplier<String> existingDetail,
+			ConflictDialog.Action existingMode, ConflictDialog conflicts) {
+
+		int slash = key.lastIndexOf('/');
+		String folder = key.substring(0, slash + 1);
+		String name = key.substring(slash + 1);
+		Predicate<String> nameTaken =
+				candidate -> plannedByRun.test(folder + candidate) || keyExists.test(folder + candidate);
+
+		if (plannedByRun.test(key)) {
+			// Another item of this same run is already going there. The policy is about what was
+			// at the destination before; it never lets two incoming items replace each other.
+			return new Settled(false, folder + ConflictDialog.autoRenameName(name, nameTaken));
+		}
+		if (!keyExists.test(key)) {
+			return new Settled(false, key);
+		}
+
+		ConflictDialog.Action action = existingMode;
+		String renameName = null;
+		if (action == null) {
+			ConflictDialog.Resolution resolution = conflicts.resolve(label, newDetail.get(), existingDetail.get(),
+					ConflictDialog.autoRenameName(name, nameTaken));
+			action = resolution.action();
+			renameName = resolution.renameName();
+		}
+
+		return switch (action) {
+			case CANCEL -> new Settled(true, null);
+			case SKIP -> new Settled(false, null);
+			case RENAME -> {
+				String chosen = renameName != null ? renameName : ConflictDialog.autoRenameName(name, nameTaken);
+				// A typed or remembered name can still clash; number it once more.
+				if (nameTaken.test(chosen)) {
+					chosen = ConflictDialog.autoRenameName(chosen, nameTaken);
+				}
+				yield new Settled(false, folder + chosen);
+			}
+			// Objects cannot be appended to, so Append and Overwrite both replace the key.
+			case APPEND, OVERWRITE -> new Settled(false, key);
+		};
+	}
+
+	/**
+	 * Whether a destination is the source itself, or for a folder lies inside it.
+	 *
+	 * @param sourceKey      the source object name, or the source folder's prefix ending in {@code /}
+	 * @param folder         whether the source is a folder
+	 * @param destinationKey the name the object would get, or the prefix the folder would get
+	 */
+	static boolean overlaps(String sourceBucket, String sourceKey, boolean folder,
+			String destinationBucket, String destinationKey) {
+		if (!java.util.Objects.equals(sourceBucket, destinationBucket)) {
+			return false;
+		}
+		// For a folder, either way round: into itself, or onto a folder it is itself inside, where
+		// its objects would land on the names of other objects of its own.
+		return folder ? destinationKey.startsWith(sourceKey) || sourceKey.startsWith(destinationKey)
+				: destinationKey.equals(sourceKey);
+	}
+
+	/** What one S3-to-S3 run reads and writes, in the destination bucket. */
+	static final class CopyPlan {
+
+		/** Every key this run will write. */
+		final Set<String> written = new HashSet<>();
+		private final Set<String> read = new HashSet<>();
+		private final List<String> readFolders = new ArrayList<>();
+		private final Map<Integer, List<String>> writtenByGroup = new java.util.HashMap<>();
+
+		/**
+		 * Note one planned copy.
+		 *
+		 * @param sourceKey      the key read, or {@code null} when it is in another bucket
+		 * @param destinationKey the key written, or {@code null} when the item is skipped
+		 */
+		void add(int group, String sourceKey, String destinationKey) {
+			if (sourceKey != null) {
+				read.add(sourceKey);
+			}
+			if (destinationKey != null) {
+				written.add(destinationKey);
+				writtenByGroup.computeIfAbsent(group, ignored -> new ArrayList<>()).add(destinationKey);
+			}
+		}
+
+		/** Note a folder this run reads from, by its prefix ending in {@code /}. */
+		void readFolder(String prefix) {
+			if (prefix != null && !prefix.isEmpty()) {
+				readFolders.add(prefix);
+			}
+		}
+
+		/** The groups that would write a key some item of this run is read from. */
+		List<Integer> groupsWritingOverSources() {
+			var groups = new ArrayList<Integer>();
+			for (var entry : writtenByGroup.entrySet()) {
+				if (entry.getValue().stream().anyMatch(this::isRead)) {
+					groups.add(entry.getKey());
+				}
+			}
+			return groups;
+		}
+
+		private boolean isRead(String key) {
+			return read.contains(key) || readFolders.stream().anyMatch(key::startsWith);
+		}
+	}
+
+	/** A destination could not be checked: the reason, carried out of a predicate. */
+	private static final class ProbeFailed extends RuntimeException {
+		private static final long serialVersionUID = 1L;
+		final transient dev.nuclr.plugin.core.panel.s3.S3Error error;
+
+		ProbeFailed(dev.nuclr.plugin.core.panel.s3.S3Error error) {
+			super(error.describe(), null, false, false);
+			this.error = error;
+		}
+	}
+
+	/** Whether a object is there. Only "not found" means no; any other failure is not an answer. */
+	private static boolean objectExists(S3Client client, String bucket, String key) {
+		S3Result<S3ObjectEntry> head = client.headObject(bucket, key);
+		if (head.isOk()) {
+			return true;
+		}
+		if (head.errorOrNull() instanceof dev.nuclr.plugin.core.panel.s3.S3Error.NoSuchKey) {
+			return false;
+		}
+		throw new ProbeFailed(head.errorOrNull());
+	}
+
+	/** Whether this machine's file names ignore case, as on Windows and macOS. */
+	private static final boolean LOCAL_NAMES_IGNORE_CASE = ignoresCase();
+
+	private static boolean ignoresCase() {
+		String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+		return os.contains("win") || os.contains("mac");
+	}
+
+	/** A local path as the file system tells files apart, for noticing two items bound for one file. */
+	static String localKey(Path path) {
+		String text = path.toAbsolutePath().normalize().toString();
+		return LOCAL_NAMES_IGNORE_CASE ? text.toLowerCase(java.util.Locale.ROOT) : text;
+	}
+
+	/** Every object name already under a destination prefix; a bucket without it has none. */
+	private static S3Result<Set<String>> existingKeys(S3Client client, String bucket, String prefix,
+			BooleanSupplier cancelled) {
+		S3Result<List<S3ObjectEntry>> listed = S3Walk.collect(client, bucket, prefix, cancelled);
+		if (!listed.isOk()) {
+			return listed.propagate();
+		}
+		Set<String> keys = new HashSet<>();
+		for (S3ObjectEntry entry : listed.orNull()) {
+			if (!entry.key().endsWith("/")) {
+				keys.add(entry.key());
+			}
+		}
+		return S3Result.ok(keys);
+	}
+
+	/**
+	 * For a move: remove the source once the copy landed. A failure here is reported, not fatal.
+	 *
+	 * <p>A folder loses only the objects in its manifest. The folder itself goes only when everything
+	 * under it arrived; otherwise what was left behind still needs somewhere to live.
+	 *
+	 * @return {@code true} when the source is gone, so its mark can be cleared
+	 */
+	private boolean deleteSource(S3Client client, NuclrResource source, Manifest manifest, List<String> failures) {
 
 		String bucket = S3Resource.bucketName(source);
 
 		if (S3Resource.isObjectDir(source)) {
-			String prefix = S3Resource.objectPrefix(source);
-			S3Result<List<S3ObjectEntry>> contents = S3Walk.collect(client, bucket, prefix, null);
-			if (!contents.isOk()) {
-				failures.add(tr("transfer.failure.not.removed", source.getName(),
-						contents.errorOrNull().display()));
-				return false;
+			var keys = new ArrayList<String>(manifest.objects());
+			boolean whole = manifest.everythingArrived();
+			if (whole) {
+				keys.addAll(manifest.folders());
+				// The folder's own placeholder, or the emptied folder stays behind.
+				keys.add(S3Resource.objectPrefix(source));
 			}
-			var keys = new ArrayList<String>();
-			for (S3ObjectEntry entry : contents.orNull()) {
-				keys.add(entry.key());
-			}
-			return deleteKeys(client, bucket, keys, source.getName(), failures);
+			return deleteKeys(client, bucket, keys, source.getName(), failures) && whole;
 		}
 
 		S3Result<Void> result = client.deleteObject(bucket, S3Resource.objectKey(source));

@@ -438,7 +438,7 @@ public final class S3Client {
 				long thisPart = Math.min(partSize, remaining);
 				byte[] part = source.readNBytes((int) thisPart);
 				if (part.length == 0) {
-					break; // the source ran short of its declared size; send what we have
+					break; // the source ran short of its declared size; refused below
 				}
 
 				long alreadyUploaded = uploaded;
@@ -471,6 +471,14 @@ public final class S3Client {
 		} catch (IOException e) {
 			abortMultipart(bucket, key, uploadId);
 			return S3Result.err(new S3Error.Network("Could not read the source file: " + e.getMessage()));
+		}
+
+		// A source that ended early must not become an object: completing with what arrived would
+		// leave a truncated file that looks like a finished upload.
+		if (uploaded != size) {
+			abortMultipart(bucket, key, uploadId);
+			return S3Result.err(new S3Error.Network("The source ended after " + uploaded + " of " + size
+					+ " bytes, so nothing was saved."));
 		}
 
 		byte[] completeBody = S3Xml.completeMultipartBody(etags);

@@ -38,50 +38,60 @@ import com.sun.net.httpserver.HttpServer;
 
 /**
  * Just enough of S3's REST API, path-style, for the actions to run against: list
- * buckets, ListObjectsV2 with delimiter and paging, HEAD, GET, PUT and server-side
- * copy. Objects live in memory; signatures are not checked.
+ * buckets, ListObjectsV2 with delimiter and paging, HEAD, GET, PUT, server-side copy,
+ * DELETE, batch delete and multipart upload. Objects live in memory; signatures are not
+ * checked.
  */
-final class FakeS3 implements AutoCloseable {
+public final class FakeS3 implements AutoCloseable {
 
-	static final Instant MODIFIED = Instant.parse("2026-10-03T10:00:00Z");
+	public static final Instant MODIFIED = Instant.parse("2026-10-03T10:00:00Z");
 
 	/** bucket -> key -> content */
-	final Map<String, NavigableMap<String, byte[]>> buckets = new ConcurrentHashMap<>();
+	public final Map<String, NavigableMap<String, byte[]>> buckets = new ConcurrentHashMap<>();
 	/** Every x-amz-copy-source the server was asked to copy from. */
-	final List<String> copies = new CopyOnWriteArrayList<>();
+	public final List<String> copies = new CopyOnWriteArrayList<>();
 	/** Every PUT that uploaded content, as bucket/key. */
-	final List<String> uploads = new CopyOnWriteArrayList<>();
+	public final List<String> uploads = new CopyOnWriteArrayList<>();
+	/** Every multipart upload that was aborted, as bucket/key. */
+	public final List<String> aborted = new CopyOnWriteArrayList<>();
+
+	/** bucket/key -> part number -> content, until the upload is completed or aborted. */
+	private final Map<String, NavigableMap<Integer, byte[]>> parts = new ConcurrentHashMap<>();
 
 	private final HttpServer server;
 
-	FakeS3() throws IOException {
+	public FakeS3() throws IOException {
 		server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
 		server.createContext("/", this::handle);
 		server.start();
 	}
 
-	String endpoint() {
+	public String endpoint() {
 		return "http://127.0.0.1:" + server.getAddress().getPort();
 	}
 
-	FakeS3 bucket(String name) {
+	public FakeS3 bucket(String name) {
 		buckets.computeIfAbsent(name, n -> new ConcurrentSkipListMap<>());
 		return this;
 	}
 
-	FakeS3 put(String bucket, String key, String content) {
+	public FakeS3 put(String bucket, String key, String content) {
 		return put(bucket, key, content.getBytes(StandardCharsets.UTF_8));
 	}
 
-	FakeS3 put(String bucket, String key, byte[] content) {
+	public FakeS3 put(String bucket, String key, byte[] content) {
 		bucket(bucket);
 		buckets.get(bucket).put(key, content);
 		return this;
 	}
 
-	String text(String bucket, String key) {
+	public String text(String bucket, String key) {
 		byte[] content = buckets.getOrDefault(bucket, new ConcurrentSkipListMap<>()).get(key);
 		return content == null ? null : new String(content, StandardCharsets.UTF_8);
+	}
+
+	public boolean has(String bucket, String key) {
+		return buckets.getOrDefault(bucket, new ConcurrentSkipListMap<>()).containsKey(key);
 	}
 
 	@Override
@@ -109,13 +119,19 @@ final class FakeS3 implements AutoCloseable {
 				return;
 			}
 			if (key.isEmpty()) {
+				if (method.equals("POST") && query.containsKey("delete")) {
+					deleteBatch(exchange, objects);
+					return;
+				}
 				listObjects(exchange, bucket, objects, query);
 				return;
 			}
 			switch (method) {
 				case "HEAD" -> head(exchange, objects.get(key));
 				case "GET" -> get(exchange, objects.get(key), key);
-				case "PUT" -> put(exchange, bucket, key);
+				case "PUT" -> put(exchange, bucket, key, query);
+				case "POST" -> multipart(exchange, bucket, key, query);
+				case "DELETE" -> delete(exchange, bucket, key, query);
 				default -> error(exchange, 405, "MethodNotAllowed", method, true);
 			}
 		}
@@ -199,7 +215,69 @@ final class FakeS3 implements AutoCloseable {
 		exchange.getResponseBody().write(content);
 	}
 
-	private void put(HttpExchange exchange, String bucket, String key) throws IOException {
+	/** Delete Objects: every named key goes, and one that is not there is no error. */
+	private void deleteBatch(HttpExchange exchange, NavigableMap<String, byte[]> objects) throws IOException {
+		String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+		int at = 0;
+		while ((at = body.indexOf("<Key>", at)) >= 0) {
+			int close = body.indexOf("</Key>", at);
+			objects.remove(body.substring(at + 5, close).replace("&lt;", "<").replace("&gt;", ">")
+					.replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"));
+			at = close;
+		}
+		send(exchange, 200, "<DeleteResult></DeleteResult>");
+	}
+
+	/** DELETE of an object, or of an unfinished multipart upload. */
+	private void delete(HttpExchange exchange, String bucket, String key, Map<String, String> query)
+			throws IOException {
+		if (query.containsKey("uploadId")) {
+			parts.remove(bucket + "/" + key);
+			aborted.add(bucket + "/" + key);
+		} else {
+			buckets.get(bucket).remove(key);
+		}
+		exchange.sendResponseHeaders(204, -1);
+	}
+
+	/** The two POSTs of a multipart upload: start one, or complete it from its parts. */
+	private void multipart(HttpExchange exchange, String bucket, String key, Map<String, String> query)
+			throws IOException {
+		String id = bucket + "/" + key;
+		if (query.containsKey("uploads")) {
+			parts.put(id, new ConcurrentSkipListMap<>());
+			send(exchange, 200, "<InitiateMultipartUploadResult><UploadId>upload-1</UploadId>"
+					+ "</InitiateMultipartUploadResult>");
+			return;
+		}
+		NavigableMap<Integer, byte[]> staged = parts.remove(id);
+		if (staged == null) {
+			error(exchange, 404, "NoSuchUpload", key, true);
+			return;
+		}
+		exchange.getRequestBody().readAllBytes();
+		var content = new java.io.ByteArrayOutputStream();
+		for (byte[] part : staged.values()) {
+			content.write(part);
+		}
+		buckets.get(bucket).put(key, content.toByteArray());
+		uploads.add(id);
+		send(exchange, 200, "<CompleteMultipartUploadResult><ETag>\"etag\"</ETag></CompleteMultipartUploadResult>");
+	}
+
+	private void put(HttpExchange exchange, String bucket, String key, Map<String, String> query)
+			throws IOException {
+		if (query.containsKey("partNumber")) {
+			NavigableMap<Integer, byte[]> staged = parts.get(bucket + "/" + key);
+			if (staged == null) {
+				error(exchange, 404, "NoSuchUpload", key, true);
+				return;
+			}
+			staged.put(Integer.valueOf(query.get("partNumber")), exchange.getRequestBody().readAllBytes());
+			exchange.getResponseHeaders().set("ETag", "\"etag\"");
+			exchange.sendResponseHeaders(200, -1);
+			return;
+		}
 		String copySource = exchange.getRequestHeaders().getFirst("x-amz-copy-source");
 		if (copySource != null) {
 			String source = URLDecoder.decode(copySource.replace("+", "%2B"), StandardCharsets.UTF_8);
